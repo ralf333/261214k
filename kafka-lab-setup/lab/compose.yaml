@@ -1,0 +1,182 @@
+# Kafka training lab: 3-node KRaft cluster plus ecosystem and monitoring.
+# Start:  docker compose up -d
+# Reset:  docker compose down   (all data is ephemeral on purpose)
+#
+# Ports: Kafka (19092, 29092, 39092) and Connect (8083) listen on localhost only.
+# The web UIs listen on BIND_ADDRESS from .env, 127.0.0.1 by default.
+
+x-kafka-common: &kafka-common
+  image: apache/kafka:${KAFKA_VERSION}
+  restart: unless-stopped
+  depends_on:
+    jmx-agent:
+      condition: service_completed_successfully
+  volumes:
+    - jmx-agent:/opt/jmx:ro
+    - ./monitoring/jmx-kafka.yml:/opt/jmx-config/kafka.yml:ro
+  healthcheck:
+    test: ["CMD-SHELL", "nc -z localhost 9092"]
+    interval: 10s
+    timeout: 5s
+    retries: 12
+
+x-kafka-env: &kafka-env
+  CLUSTER_ID: 4L6g3nShT-eMCtK--X86sw
+  KAFKA_PROCESS_ROLES: broker,controller
+  KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka1:9093,2@kafka2:9093,3@kafka3:9093
+  KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+  KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,HOST:PLAINTEXT
+  KAFKA_LOG_DIRS: /var/lib/kafka/data
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+  KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+  KAFKA_MIN_INSYNC_REPLICAS: 2
+  KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+  KAFKA_HEAP_OPTS: -Xms512m -Xmx512m
+  # JMX exporter for Prometheus. Only set on the broker containers: CLI tools
+  # run in the separate "cli" container, otherwise the agent port would clash.
+  KAFKA_OPTS: -javaagent:/opt/jmx/jmx_prometheus_javaagent.jar=7071:/opt/jmx-config/kafka.yml
+
+services:
+  # Downloads the Prometheus JMX exporter agent once into a shared volume.
+  jmx-agent:
+    image: curlimages/curl:8.10.1
+    user: root
+    volumes:
+      - jmx-agent:/agent
+    command:
+      - sh
+      - -c
+      - >
+        test -f /agent/jmx_prometheus_javaagent.jar ||
+        curl -fsSL -o /agent/jmx_prometheus_javaagent.jar
+        https://repo1.maven.org/maven2/io/prometheus/jmx/jmx_prometheus_javaagent/${JMX_EXPORTER_VERSION}/jmx_prometheus_javaagent-${JMX_EXPORTER_VERSION}.jar
+
+  kafka1:
+    <<: *kafka-common
+    hostname: kafka1
+    ports:
+      - "127.0.0.1:19092:19092"
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 1
+      KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,HOST://:19092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka1:9092,HOST://localhost:19092
+
+  kafka2:
+    <<: *kafka-common
+    hostname: kafka2
+    ports:
+      - "127.0.0.1:29092:29092"
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 2
+      KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,HOST://:29092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka2:9092,HOST://localhost:29092
+
+  kafka3:
+    <<: *kafka-common
+    hostname: kafka3
+    ports:
+      - "127.0.0.1:39092:39092"
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 3
+      KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,HOST://:39092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka3:9092,HOST://localhost:39092
+
+  # Container for the Kafka command line tools. Participants open a shell here:
+  # docker compose exec cli bash
+  cli:
+    image: apache/kafka:${KAFKA_VERSION}
+    command: ["sleep", "infinity"]
+    working_dir: /opt/kafka
+    volumes:
+      - ./data:/data
+
+  connect:
+    image: apache/kafka:${KAFKA_VERSION}
+    restart: unless-stopped
+    command: ["/opt/kafka/bin/connect-distributed.sh", "/opt/connect/connect-distributed.properties"]
+    depends_on:
+      kafka1: { condition: service_healthy }
+      kafka2: { condition: service_healthy }
+      kafka3: { condition: service_healthy }
+    environment:
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+    volumes:
+      - ./connect/connect-distributed.properties:/opt/connect/connect-distributed.properties:ro
+      - ./data:/data
+    ports:
+      # Localhost only: the Connect REST API has no authentication and can be
+      # abused to run code on the host if exposed to the internet.
+      - "127.0.0.1:8083:8083"
+
+  schema-registry:
+    image: confluentinc/cp-schema-registry:${SCHEMA_REGISTRY_VERSION}
+    restart: unless-stopped
+    depends_on:
+      kafka1: { condition: service_healthy }
+      kafka2: { condition: service_healthy }
+      kafka3: { condition: service_healthy }
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: kafka1:9092,kafka2:9092,kafka3:9092
+      SCHEMA_REGISTRY_HEAP_OPTS: -Xms256m -Xmx512m
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:8081:8081"
+
+  kafka-ui:
+    image: kafbat/kafka-ui:${KAFKA_UI_VERSION}
+    restart: unless-stopped
+    depends_on:
+      kafka1: { condition: service_healthy }
+    environment:
+      KAFKA_CLUSTERS_0_NAME: training
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka1:9092,kafka2:9092,kafka3:9092
+      KAFKA_CLUSTERS_0_SCHEMAREGISTRY: http://schema-registry:8081
+      # Connect is intentionally not wired in: the UI has no login and would
+      # expose the Connect API through the back door.
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:8080:8080"
+
+  nifi:
+    image: apache/nifi:${NIFI_VERSION}
+    restart: unless-stopped
+    environment:
+      NIFI_WEB_HTTPS_PORT: 8443
+      SINGLE_USER_CREDENTIALS_USERNAME: ${NIFI_USER}
+      SINGLE_USER_CREDENTIALS_PASSWORD: ${NIFI_PASSWORD}
+      NIFI_JVM_HEAP_INIT: 512m
+      NIFI_JVM_HEAP_MAX: 1g
+    volumes:
+      - ./data:/data
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:8443:8443"
+
+  prometheus:
+    image: prom/prometheus:${PROMETHEUS_VERSION}
+    restart: unless-stopped
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:9090:9090"
+
+  grafana:
+    image: grafana/grafana:${GRAFANA_VERSION}
+    restart: unless-stopped
+    environment:
+      # Training setup: no login, everyone can build dashboards.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Editor
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:3000:3000"
+
+volumes:
+  jmx-agent:

@@ -1,0 +1,5 @@
+{"ereignis":"eingegangen","bestellung":"B-1001","kunde":"K-17","artikel":"A-300","menge":2,"betrag":39.80}
+{"ereignis":"eingegangen","bestellung":"B-1003","kunde":"K-05","artikel":"A-120","menge":1,"betrag":12.50}
+{"ereignis":"eingegangen","bestellung":"B-1005","kunde":"K-22","artikel":"A-410","menge":3,"betrag":74.70}
+{"ereignis":"storniert","bestellung":"B-1001","kunde":"K-17","artikel":"A-300","menge":2,"betrag":39.80}
+{"ereignis":"eingegangen","bestellung":"B-1008","kunde":"K-09","artikel":"A-300","menge":1,"betrag":19.90}

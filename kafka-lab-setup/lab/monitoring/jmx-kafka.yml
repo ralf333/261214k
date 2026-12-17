@@ -1,0 +1,6 @@
+# Export all Kafka MBeans. Fine for a training cluster; production setups
+# usually restrict this with specific rules.
+lowercaseOutputName: true
+lowercaseOutputLabelNames: true
+rules:
+  - pattern: ".*"
